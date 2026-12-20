@@ -3,7 +3,7 @@
 Карта исходников монорепозитория: **роль файла** и **публичные сущности**.  
 Платформенные и генерируемые каталоги (`app/android/`, `app/ios/`, `app/build/`, `.dart_tool/` и т.п.) здесь не расписываются — править их без явной нужды не нужно.
 
-См. также: [README.md](./README.md) · [AGENTS.md](./AGENTS.md)
+См. также: [README.md](./README.md) · [AGENTS.md](../AGENTS.md)
 
 ## 📒 Содержание
 
@@ -65,6 +65,7 @@ sequenceDiagram
 
 ```
 road_pulse/
+├── AGENTS.md             # канонические инструкции для ИИ-агентов и разработчиков
 ├── app/                  # Flutter-клиент (package road_pulse)
 │   ├── assets/fonts/     # Unbounded, Onest, JetBrains Mono
 │   ├── assets/icon/      # logo.png
@@ -72,7 +73,7 @@ road_pulse/
 ├── backend/              # Go 1.25 API (module road_pulse/backend)
 │   ├── cmd/api/          # точка входа
 │   └── internal/         # config, database, models, osrm, sms, service, handler
-└── docs/                 # README.md, ARCHITECTURE.md, AGENTS.md
+└── docs/                 # README.md, ARCHITECTURE.md, AGENTS.md (ссылка на корень)
 ```
 
 ## 🧱 Сервис телеметрии
@@ -97,6 +98,7 @@ backend/
 ├── internal/handler/middleware.go   # RequireAuth / OptionalAuth
 ├── internal/handler/http.go         # respondJSON/respondError (маппинг ошибок сервисов в коды), decodeJSON, userIDFrom
 ├── internal/handler/ratelimit.go    # RateLimiter (скользящее окно) и middleware RateLimit
+├── internal/handler/ratelimit_test.go # unit-тесты ограничителя частоты запросов
 ├── .env.example                     # шаблон переменных окружения
 ├── Dockerfile                       # multi-stage: сборка Go → alpine
 ├── docker-compose.yaml              # postgis/postgis:15-3.3 + api
@@ -112,7 +114,7 @@ backend/
 | `main()` | function | Точка входа, wiring, graceful shutdown |
 | `GET /health` | inline handler | `SELECT PostGIS_Version()`; `200 {status, postgis}` либо `503 {detail}` |
 | Роутер | `chi.Router` | `middleware.Logger`, `middleware.Recoverer` |
-| Роуты `/api/v1/auth` | group | `request-code` (5 за 10 мин с IP), `verify-code` (20 за 10 мин), `refresh`, `logout`; под `RequireAuth` — `GET`/`PATCH`/`DELETE /me` и `POST /sync-stats` |
+| Роуты `/api/v1/auth` | group | `request-code` (5 за 10 мин с IP), `verify-code` (20 за 10 мин), `refresh`, `logout`; под `RequireAuth` — `GET`/`PATCH`/`DELETE /me`, `POST /sync-stats`, `POST /change-phone/request-code` и `POST /change-phone/verify` |
 | Роуты `/api/v1/trips` | group | `POST /start`, `POST /finish`, `GET /last` под `RequireAuth` |
 | Роут `/api/v1/telemetry` | group | `POST` (120/мин) и `POST /distance` (90/мин) под `OptionalAuth`, `GET` без авторизации, комментарии: `GET` публично и `POST` (10/мин) под `RequireAuth`. Лимиты — по пользователю из JWT, для гостей по IP (`trustProxy` в `main.go`) |
 
@@ -120,8 +122,8 @@ backend/
 
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
-| `Config` | struct | `AppEnv`, `Port`, `DatabaseURL`, `OSRMBase`, `JWTSecret`, `TrustProxy`, `SMSGateURL`, `SMSGateUser`, `SMSGatePassword` |
-| `Load()` | func | Чтение ENV; `DATABASE_URL` и `JWT_SECRET` обязательны (`log.Fatal` с подсказкой про `.env.example`); `APP_ENV` по умолчанию `development`; у OSRM читаются оба имени — `OSRM_BASE` и `OSRM_BASE_URL` |
+| `Config` | struct | `AppEnv`, `Port`, `DatabaseURL`, `OSRMBase`, `JWTSecret`, `TrustProxy`, `SMSGateURL`, `SMSGateUser`, `SMSGatePassword`, `ExposeOTP`, `ActivityTZ` |
+| `Load()` | func | Чтение ENV; `DATABASE_URL` и `JWT_SECRET` обязательны (`log.Fatal` с подсказкой про `.env.example`); `APP_ENV` по умолчанию `development`, `ACTIVITY_TZ` — `Europe/Moscow`; у OSRM читаются оба имени — `OSRM_BASE` и `OSRM_BASE_URL` |
 
 Секрет JWT приходит в `main.go` из `cfg.JWTSecret` — отдельного `os.Getenv("JWT_SECRET")` больше нет. Провайдер SMS выбирается в `main.go` через `sms.NewProvider(cfg)`: при заданных `SMS_GATE_USER` и `SMS_GATE_PASSWORD` это `GateProvider`, в `production` без них — `log.Fatal`, иначе `MockProvider` с предупреждением в лог. `cfg.ExposeOTP` (`EXPOSE_OTP`, в `production` — `log.Fatal`) передаётся в `NewAuthService`. `cfg.TrustProxy` передаётся в `RateLimit`.
 
@@ -130,7 +132,8 @@ backend/
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
 | `Connect(ctx, dbURL)` | func → `*pgxpool.Pool` | Разбор DSN, `MaxConns=25`, `MinConns=2`, idle 5 мин, `Ping` с таймаутом 5 с |
-| `InitSchema(ctx, pool)` | func | Идемпотентные миграции: `CREATE EXTENSION postgis`, таблицы, индексы (`idx_telemetry_user_id`, GIST по `location`, `idx_telemetry_type_time`, `idx_telemetry_user_type_time`, `ux_telemetry_user_event`, `idx_users_phone`); старым строкам `severity` проставляется по прежним порогам |
+| `InitSchema(ctx, pool)` | func | Идемпотентные миграции: `CREATE EXTENSION postgis`, таблицы, индексы (`idx_telemetry_user_id`, GIST по `location`, `idx_telemetry_type_time`, `idx_telemetry_user_type_time`, `ux_telemetry_user_event`, `idx_users_phone`, `idx_trips_user_id`, `idx_trips_started_at`, `idx_defect_comments_cluster_id`), очистка `distance_batches` старше 30 дней; старым строкам `severity` проставляется по прежним порогам |
+| `BackfillActivity(ctx, pool, tz)` | func | Идемпотентно переносит пробег из `trips` в `user_activity_days` с учётом пояса `tz` (`ON CONFLICT DO NOTHING`) |
 
 | Таблица | Ключевые поля |
 |---------|---------------|
@@ -161,11 +164,15 @@ backend/
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
 | `RequestCodePayload` | struct | `phone` |
+| `RequestCodeResponse` | struct | `status`, `retry_after`, `code` (только при `EXPOSE_OTP=true` и `MockProvider`) |
 | `VerifyCodePayload` | struct | `phone`, `code` |
 | `RefreshTokenPayload` | struct | `refresh_token` |
-| `UserProfile` | struct | `id`, `phone`, `name`, `city`, `car_clearance`, `total_distance_meters`, `total_defects`, `pothole_count`, `rough_road_count`, `rating`, `saved_suspensions`, `community_percentile`, `streak_days`, `unlocked_achievements`, `activity_days` (`ActivityDay`: `date`, `distance_meters`, `defects`), `created_at` |
+| `ActivityDay` | struct | `date`, `distance_meters`, `defects` |
+| `UserProfile` | struct | `id`, `phone`, `name`, `city`, `car_clearance`, `total_distance_meters`, `total_defects`, `pothole_count`, `rough_road_count`, `rating`, `saved_suspensions`, `community_percentile`, `streak_days`, `unlocked_achievements`, `activity_days` (`[]ActivityDay`), `created_at` |
 | `AuthResponse` | struct | `access_token`, `refresh_token`, `user`, `is_new_user` |
-| `UpdateProfilePayload` | struct | Указатели `name`, `city`, `car_clearance`, `streak_days`, `unlocked_achievements` (частичное обновление) |
+| `ChangePhoneResponse` | struct | `access_token`, `user` |
+| `UpdateProfilePayload` | struct | Указатели `name`, `city`, `car_clearance` (частичное обновление) |
+| `SyncStatsPayload` | struct | `streak_days`, `unlocked_achievements` (запрос в `POST /auth/sync-stats`; сервер использует только `unlocked_achievements`, серию считает сам) |
 
 Файл `internal/models/trip.go` описывает `Trip`, `StartTripResponse` и `FinishTripPayload`: старт поездки, финиш с пробегом, числом дефектов и долями качества покрытия.
 
@@ -209,12 +216,11 @@ backend/
 
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
-| `ErrInvalidCode`, `ErrCodeExpired`, `ErrTooManyAttempts`, `ErrRateLimited`, `ErrOTPLocked`, `ErrInvalidPhone`, `ErrInvalidProfile`, `ErrInvalidToken`, `ErrUserNotFound` | error | Типизированные ошибки; `respondError` в handler мапит их в коды |
+| `ErrInvalidCode`, `ErrCodeExpired`, `ErrTooManyAttempts`, `ErrRateLimited`, `ErrOTPLocked`, `ErrInvalidPhone`, `ErrInvalidProfile`, `ErrInvalidToken`, `ErrUserNotFound`, `ErrSamePhone`, `ErrPhoneTaken` | error | Типизированные ошибки; `respondError` в handler мапит их в коды (`400` / `401` / `409` / `429`) |
 | `MaxStreakDays`, `MaxAchievements` | const `3650`, `30` | Потолки значений из `sync-stats`: они входят в рейтинг, но приходят с клиента |
 | `AuthService` | struct | Пул `pgx`, `jwtSecret` и `sms.Provider` |
-| `NewAuthService(pool, secret, smsProvider, exposeOTP)` | func | При `nil` подставляется `sms.NewMockProvider()`; секрет короче 32 символов даёт предупреждение; `exposeOTP` действует только вместе с `MockProvider` (`sms.IsMock`) |
-| `RequestCode(ctx, phone)` | method | Возвращает `*models.RequestCodeResponse`; поле `Code` заполняется только при `exposeOTP` |
-| `RequestCode(ctx, rawPhone)` | method → `(retryAfter, error)` | 4-значный код, в `otp_codes` лежит HMAC (секрет + номер), TTL 5 мин. Окно повтора (60 с, а после трёх неверных попыток — 15 мин) проверяется атомарно в UPSERT. Код наружу не возвращается |
+| `NewAuthService(pool, secret, smsProvider, exposeOTP, activityTZ)` | func | При `nil` подставляется `sms.NewMockProvider()`; секрет короче 32 символов даёт предупреждение; `exposeOTP` действует только вместе с `MockProvider` (`sms.IsMock`) |
+| `RequestCode(ctx, rawPhone)` | method → `*models.RequestCodeResponse` | 4-значный код (`crypto/rand`), в `otp_codes` лежит HMAC (секрет + номер), TTL 5 мин. Окно повтора (60 с, а после трёх неверных попыток — 15 мин) проверяется атомарно в UPSERT; поле `Code` заполняется только при `exposeOTP` |
 | `VerifyCode(ctx, rawPhone, code)` | method → `*AuthResponse` | Попытка списывается одним `UPDATE` до сравнения (не более 3), TTL и `hmac.Equal`; пользователь создаётся через `INSERT ... ON CONFLICT (phone)`; access (HS256, 24 ч) и refresh (32 байта hex, sha256 в БД, 60 дней) |
 | `Refresh(ctx, oldToken)` | method → `*AuthResponse` | Условный `UPDATE ... SET revoked` атомарно отзывает старый refresh, один токен нельзя обменять дважды; отозванные токены хранятся ещё 7 дней |
 | `Logout(ctx, token)` | method → `error` | Отзыв refresh-токена |
@@ -224,7 +230,8 @@ backend/
 | `SyncStats(ctx, userID, achievements)` | method → `*UserProfile` | Записывает число наград с ограничением `MaxAchievements` и возвращает профиль; серию с клиента не принимает |
 | `loadActivity(ctx, user)` | method | Дни с пробегом (`user_activity_days`) и дефектами (`telemetry`) в поясе `ACTIVITY_TZ`; заполняет `activity_days` (28 дней) и `streak_days`, сохраняя серию в `users` для рейтинга |
 | `ActivityStreak(days, today)` | func → `int` | Чистая формула серии (`auth.go`): подряд идущие активные дни до сегодня; без активности сегодня счёт идёт от вчера |
-| `DeleteAccount(ctx, userID)` | method → `error` | Транзакция: анонимизация телеметрии и удаление пользователя |
+| `RequestPhoneChangeCode(ctx, userID, rawPhone)` / `ChangePhone(ctx, userID, rawPhone, code)` | methods | Проверка уникальности и несовпадения нового номера, общий `issueOTP`/`consumeOTP`, обновление `users.phone` и перевыпуск access-токена |
+| `DeleteAccount(ctx, userID)` | method → `error` | Транзакция: анонимизация телеметрии, удаление пользователя (`ErrUserNotFound`, если строки нет) и очистка оставшихся `otp_codes` по его номеру |
 | `getUser`, `normalizePhone`, `hashString`, `hashOTP`, `generateAccessToken`, `generateRefreshToken` | private | Чтение строки `users`, нормализация номера (только цифры, `8…` → `+7…`), sha256, HMAC кода, выпуск токенов |
 
 Определение «нового» пользователя: пустые имя **или** город.
@@ -241,7 +248,7 @@ backend/
 | `telemetry.go` | `GetTelemetry`, `PostDistance` | methods | Кластеры; пробег: невалидный токен → `401` (иначе клиент считал бы гостевой `200` успехом и стирал буфер) |
 | `telemetry.go` | `GetComments` / `PostComment` | methods | Чтение по `cluster_id` и добавление (автор — из профиля пользователя в БД) |
 | `trip.go` | `StartTrip`, `FinishTrip`, `GetLastTrip` | methods | Старт, финиш с агрегатами и последняя поездка (`404` для чужой или уже завершённой, `400` для невалидных значений; лимит 30 в минуту) |
-| `auth.go` | `RequestCode`, `VerifyCode`, `Refresh`, `Logout`, `GetMe`, `UpdateMe`, `DeleteMe`, `SyncStats` | methods | Валидация payload, ответы через `respondError` |
+| `auth.go` | `RequestCode`, `VerifyCode`, `Refresh`, `Logout`, `GetMe`, `UpdateMe`, `DeleteMe`, `SyncStats`, `RequestPhoneChangeCode`, `ConfirmPhoneChange` | methods | Валидация payload, ответы через `respondError` |
 | `middleware.go` | `ContextUserIDKey` | const `contextKey` | Ключ `user_id` в `context.Context` |
 | `middleware.go` | `RequireAuth(authService)` | func → `func(http.Handler) http.Handler` | Обязательный `Authorization: Bearer`, иначе `401` |
 | `middleware.go` | `OptionalAuth(authService)` | func → `func(http.Handler) http.Handler` | Пробрасывает `userID`, если токен валиден; гостевые запросы не блокирует |
@@ -249,7 +256,7 @@ backend/
 ### Dockerfile и docker-compose.yaml
 
 - **Dockerfile**: сборка `CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/server cmd/api/main.go`, рантайм `alpine` с `ca-certificates` и `tzdata`, порт 8000. Базовый образ сборки — `golang:1.25-alpine`, как и требует `go.mod`.
-- **Compose**: `db` (`postgis/postgis:15-3.3`, том `road_pulse_data`, БД `road_pulse_db`) и `api` (сборка из Dockerfile, порт `8001:8000`, ENV `DATABASE_URL`, `PORT`, `OSRM_BASE`, `JWT_SECRET`).
+- **Compose**: `db` (`postgis/postgis:15-3.3`, том `road_pulse_data`, БД `road_pulse_db`) и `api` (сборка из Dockerfile, порт `8001:8000`, ENV `APP_ENV`, `DATABASE_URL`, `PORT`, `OSRM_BASE`, `JWT_SECRET`, `SMS_GATE_URL`, `SMS_GATE_USER`, `SMS_GATE_PASSWORD`, `TRUST_PROXY`, `EXPOSE_OTP`).
 
 ## 📱 Клиент
 
@@ -266,6 +273,8 @@ lib/
 ├── address_service.dart          # название места дефекта: сервер (road_name) → геокодер, кэш
 ├── detection.dart                # bumpThresholdFor(скорость), GravityFilter (вертикаль и горизонталь)
 ├── theme_store.dart              # ThemeStore: сохранение режима темы
+├── recording_settings.dart       # minRecordSpeedNotifier и RecordingSettings (порог записи 20–80 км/ч)
+├── notification_service.dart     # NotificationService: локальное уведомление с OTP-кодом (MethodChannel)
 ├── main_scaffold.dart            # shell + bottom nav: Карта / Дефекты / Запись / Профиль
 ├── map_screen.dart               # карта кластеров и линий + капсула + шторка маршрута
 ├── list_screen.dart              # лента дефектов: сводка с Полосой, фильтры, карточки
@@ -284,6 +293,7 @@ lib/
     ├── theme_mode_selector.dart  # переключатель «Система / Светлая / Тёмная»
     ├── road_ribbon.dart          # «Полоса» — лента качества покрытия
     ├── nav_arrow.dart            # «вы здесь»: навигационная стрелка по курсу, без курса — точка
+    ├── map_icons.dart            # генерация bitmap-маркеров для Yandex MapKit, флаг isMapkitReady и заглушка
     └── defect_address.dart       # подпись места дефекта (дорога с сервера, запасной геокодер)
 ```
 
@@ -292,9 +302,9 @@ lib/
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
 | `themeModeNotifier` | `ValueNotifier<ThemeMode>` | Глобальное переключение темы; стартовое значение читается из `ThemeStore`, каждое изменение сохраняется |
-| `main()` | entry | `ensureInitialized`, `initCommunicationPort`, загрузка темы, `runApp` |
+| `main()` | entry | `ensureInitialized`, `initCommunicationPort`, загрузка темы и порога записи, инициализация `yandex_maps_mapkit_lite` при заданном `MAPKIT_API_KEY`, `runApp` |
 | `MyApp` | StatelessWidget | `MaterialApp`: светлая и тёмная темы + `themeModeNotifier`, home — `AuthGate` |
-| `AuthGate` | StatefulWidget | Состояние `bool? _authenticated` по `ApiService.isAuthenticated()`: ожидание → спиннер, авторизован → `MainScaffold`, иначе `AuthScreen`. На `AppLifecycleState.resumed` фиксирует вход в статистику активности и перепроверяет сессию (фоновая служба могла сбросить её из-за отозванного refresh), не перерисовывая интерфейс спиннером |
+| `AuthGate` | StatefulWidget | Состояние `bool? _authenticated` по `ApiService.isAuthenticated()`: ожидание → спиннер, авторизован → `MainScaffold`, иначе `AuthScreen`. На `AppLifecycleState.resumed` перепроверяет сессию (фоновая служба могла сбросить её из-за отозванного refresh), не перерисовывая интерфейс спиннером |
 
 ### app_theme.dart
 
@@ -302,13 +312,14 @@ lib/
 |----------|-----|------------|
 | `PolotnoColors` | `ThemeExtension<PolotnoColors>` | Токены: `voidBg`, `asphalt`, `surf`/`surf2`, `edge`/`edge2`, `ink`/`ink2`/`ink3`, `mark*`, `s1`/`s2`/`s3` (+ `Soft`), `glass`, `glassTab`, `term`; пресеты `light` (`#EDEDEA`) и `dark` (`#08090A`) |
 | `PolotnoThemeContext.colors` | extension on `BuildContext` | Доступ к токенам текущей темы |
+| `kPolotnoEase` / `polotnoRoute` | const / func | Единая кривая `Cubic(0.23, 1.0, 0.32, 1.0)` и `PageRouteBuilder` (полноэкранный горизонтальный сдвиг листов с `secondaryAnimation`) для переходов между экранами |
 | `AppTheme` | class | `fontUi = 'Onest'`, `fontDisplay = 'Unbounded'`, `fontMono = 'JetBrains Mono'`, `lightTheme`/`darkTheme` (Material 3) |
 
 ### main_scaffold.dart
 
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
-| `MainScaffold` | StatefulWidget | `IndexedStack` из `MapScreen` / `ListScreen` / `DetectScreen` / `ProfileScreen` + таб-бар на 4 таба на сплошной подложке (без `BackdropFilter`); скрытые вкладки обёрнуты в `TickerMode(enabled: false)` — по нему экраны гасят тикеры и GPS |
+| `MainScaffold` | StatefulWidget | `Stack` (`Offstage` + `IgnorePointer` + `TickerMode`) из `MapScreen` / `ListScreen` / `DetectScreen` / `ProfileScreen` с полноэкранным горизонтальным перелистыванием вкладок и таб-баром на 4 таба на сплошной подложке (без `BackdropFilter`); скрытые вкладки гасят тикеры и GPS |
 | `MainScaffold.of(context)` | static | Доступ к состоянию из потомков |
 | `MainScaffoldState.switchTab(index)` | method | Переключение вкладки (используется картой для переходов) |
 
@@ -323,18 +334,18 @@ lib/
 | `_buildClusterMarkers` | method | На зуме < 13 дефекты группируются `clusterByGrid` из `calculations.dart` (ячейка 64 px Web Mercator): кружок с числом, цвет — худшая степень, тап приближает на 2 уровня |
 | `_refreshNearest` / `_setGpsListening` | methods | Три ближайших дефекта считаются не чаще раза в 5 с и при загрузке данных; поток GPS отключается, когда вкладка скрыта (`TickerMode.valuesOf`) |
 | `_buildMarkers` | method | Неподтверждённые кластеры — полые серые кружки |
-| `_buildRecordCapsule` / `_buildSearchBar` / `_buildFloatingActionBtn` | methods | Верхние оверлеи карты (капсула «ЗАПИСЬ», поиск «Куда едем?», кнопки «где я» и слои) |
+| `_buildRecordCapsule` / `_buildSearchBar` / `_buildFloatingActionBtn` | methods | Верхние оверлеи карты: капсула «ЗАПИСЬ» (статус службы и скорость), поиск «Куда едем?» (макет), кнопки «где я» и слои (заглушка) |
 | `_buildDraggableSheet` | method | `DraggableScrollableSheet` (`0.22`/`0.38`/`0.85`): Полоса по долям `severity` реальных дефектов, стат-пилюли (один `Future<UserStats>` в состоянии, а не запрос на каждую перерисовку) и «Ближайшие дефекты» по расстоянию до пользователя |
 
-Тайлы: `tile.openstreetmap.org`, в тёмной теме — `darkModeTileBuilder`. Зум 3–19, `CameraConstraint.contain` по границам мира не даёт отдалить карту до пустых полей.
+Движок: `yandex_maps_mapkit_lite` (`YandexMap`), в тёмной теме — `nightModeEnabled = true`, зум 3–19. Без `--dart-define=MAPKIT_API_KEY=...` выводится заглушка вместо падения.
 
 ### list_screen.dart
 
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
-| `ListScreen` | StatefulWidget | Лента: сводка (всего и подтверждено + Полоса по `max_force`) и карточки дефектов |
+| `ListScreen` | StatefulWidget | Лента: сводка (всего и подтверждено + Полоса по `defectSeverity`) и карточки дефектов |
 | `_filters` / `_applyFilter` | field / method | Чипы «Сегодня / Неделя / Месяц / Всё время» и сортировка по дате |
-| `_parseDate` | method | `created_at` → `timestamp` → `DateTime.now()`: API дату не отдаёт, поэтому фильтры работают как заготовка |
+| `_parseDate` | method | `parseDefectDate(created_at ?? timestamp)`: парсит `created_at` из API в локальное время, с фолбэком на `DateTime.now()` |
 | `DefectAddress` | widget | Подпись места: `road_name` сервера сразу, иначе геокодер через `AddressService` (кэш по координатам); запасных значений «Москва/Улица» нет |
 | `_buildDefectCard` | method | Плейсхолдер-превью с бейджем S/M/L, подпись места, координаты, дата и время, `severity` → РОВНО/ЗАМЕТНО/ЖЁСТКО, счётчик подтверждений, «Объезд», переход в `PotholeDetailsScreen` |
 | `_buildEmptyState` / `RefreshIndicator` | widgets | Пустое состояние и обновление жестом |
@@ -374,12 +385,13 @@ lib/
 
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
-| `PotholeDetailsScreen` | StatefulWidget | Карточка дефекта: принимает `defect` (кластер из API), показывает силу, тип, счётчики, правило подтверждения, мини-карту и комментарии из API; фото — плейсхолдеры |
+| `PotholeDetailsScreen` | StatefulWidget | Карточка дефекта: принимает `defect` (кластер из API), показывает силу, тип, счётчики, правило подтверждения, мини-карту и комментарии из API; фото и кнопки действий — заглушки |
 | `_lat` / `_lon` / `_clusterId` | getters | Достают координаты и `cluster_id` из `defect`, без мок-значений |
 | `_resolveAddress` | method | Название места через `AddressService.resolve` (дорога с сервера или геокодер) |
 | `_commentsFuture` / `_reloadComments` | field / method | Загрузка комментариев через `ApiService.getComments` |
-| `ImpactSpikePainter` | CustomPainter | График профиля удара |
-| `MiniRoadPainter` | CustomPainter | Схематичная мини-карта |
+| `_buildMiniMap` | method | Неинтерактивная мини-карта (`YandexMap` с отключёнными жестами и двумя кругами) |
+| `_buildActionButtons` | method | Четыре кнопки действий («Объехать», «Она ещё тут», «Починили», «Поделиться») — заглушки со `SnackBar` |
+| `ImpactSpikePainter` | CustomPainter | Статический декоративный график профиля удара (`shouldRepaint => false`) |
 
 Кластер передаётся параметром: и карта, и лента открывают экран с данными дефекта.
 
@@ -402,7 +414,7 @@ lib/
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
 | `ApiService` | class (static) | Единая точка HTTP, токенов, логов, статистики, поездок и комментариев |
-| `baseUrl` / `apiUrl` | const | Адрес API из `String.fromEnvironment('API_BASE_URL')` с прод-дефолтом |
+| `baseUrl` / `apiUrl` | const | Адрес API из `String.fromEnvironment('API_BASE_URL')` с дефолтом `http://185.37.228.135:8001/api/v1` |
 | `logs` | `ValueNotifier<List<LogEntry>>` | Буфер журнала для экрана «Запись» |
 | `addLog(raw)` | static | Чистит эмодзи-префиксы isolate и классифицирует запись в `LogKind.ok`/`hit`/`warn` |
 | `LogEntry` / `LogKind` | class / enum | Строка журнала: время, текст, вид |
@@ -411,7 +423,8 @@ lib/
 | `getActivityData()` / `getCachedActivityData()` | static Future | Серия и сетка 28 дней из `GET /auth/me` (`activity_days`); ответ кэшируется в `activity_cache_v1`, второй метод читает только кэш; уровень клетки — `activityLevel` из `calculations.dart` |
 | `requestCode(phone)` / `verifyCode(phone, code)` | static Future | Авторизация; сохранение access/refresh токенов и профиля |
 | `updateProfile({name, city, clearance})` | static Future | Локальное сохранение и `PATCH /auth/me` при наличии токена |
-| `deleteAccount()` | static Future | `DELETE /auth/me` с последующей очисткой локальной сессии |
+| `requestPhoneChangeCode(phone)` / `confirmPhoneChange(phone, code)` | static Future | Смена номера под `Bearer`: запрос и проверка OTP, обновление токена и `auth_user_phone` |
+| `deleteAccount()` | static Future | `DELETE /auth/me`, сброс токенов, остановка фоновой службы и полная очистка аккаунтных ключей (без лишнего `POST /auth/logout`) |
 | `getAccessToken()` / `getValidAccessToken()` | static Future | Access-токен с автообновлением: за 60 с до `exp` меняется по refresh (`refreshTokens`, один запрос на изолят, защита от гонки между изолятами) |
 | `isAuthenticated()` / `getUserProfile()` / `logout()` | static Future | Работа с сессией (токены и профиль в `SharedPreferences`) |
 | `_httpTimeout` | const `12 с` | Таймаут каждого HTTP-вызова; зависший запрос иначе блокировал бы отправку пробега |
@@ -453,7 +466,8 @@ lib/
 | `_feedRoughBins` / `_evaluateRoughRoad` | methods | RMS вертикали в бинах по 0.5 с; `rough_road`, если 4 из 5 бинов выше 1.5 м/с² при 20–60 км/ч; пауза 10 с после отправки |
 | `_emitDefect` / `_deliver` | methods | Серьёзность — по превышению порога (`potholeSeverity`); отправка через `ApiService.sendDefectStatus` с `clientEventId`, временем пика, курсом и точностью. Дефект идёт в счётчик поездки только после доставки и если сервер не вернул `duplicate` |
 | `_queue` / `_flushQueue` | field / method | Очередь неотправленных дефектов в `SharedPreferences` (до 100, 24 ч, 5 попыток); отсутствие сети (статус 0) попыткой не считается; `4xx`, кроме 401/408/429, из очереди отбрасываются |
-| `_updateDistance(position)` | method | Одометр: точность ≤ 80 м, шаг 0.6–300 м на любой скорости; опорная точка не сдвигается на микрошагах; метры идут в `AchievementService` и в буфер |
+| `_updateDistance(position)` | method | Одометр через `shouldCountOdometerStep`: отсев точности ≤ 0 / > 35 м, дрейфа на месте и скачков > 65 м/с; при выходе из туннеля (`>= 300 м` и `dt > 10 с`) сдвигается только опорная точка без прибавки метров |
+| `onReceiveData(data)` | override | Приём `MIN_SPEED:<значение>` для обновления порога скорости записи на лету |
 | `_checkAndSyncDistance({force})` | method | Отправка при ≥ 25 м, либо ≥ 5 м за 20 с, либо принудительно; один запрос в полёте, после ошибки пауза 15 с |
 | `onStart` / `onRepeatEvent` / `onDestroy` | overrides | Старт датчиков, раз в 5 с: сохранение буфера, отправка пробега, очередь; в конце — закрытие поездки (доли качества по сегментам 100 м), сброс пробега |
 
@@ -463,12 +477,13 @@ lib/
 |----------|-----|------------|
 | `AuthStep` | enum | `start`, `phone`, `code`, `codeError`, `name`, `access` |
 | `AuthScreen` | StatefulWidget | Пошаговый вход через `switch (_step)` в `build` |
-| `_handleRequestCode` | method | `ApiService.requestCode`, таймер повторной отправки 60 с |
+| `_handleRequestCode` | method | `ApiService.requestCode`, таймер повторной отправки 60 с; при наличии `code` запускает `_scheduleOtpDelivery` |
+| `_scheduleOtpDelivery` | method | Показывает системное уведомление через `NotificationService.showOtpCode` и с задержкой автоматически подставляет код и вызывает `_handleVerifyCode` |
 | `_handleVerifyCode` | method | `ApiService.verifyCode`; новый пользователь → шаг `name`, существующий → `MainScaffold`; ошибка → `codeError` |
 | `_handleSaveProfileAndContinue` | method | Валидация имени и города, `ApiService.updateProfile`, переход к `access` |
-| `_onKeyPress` / `_buildKeypad` | methods | Своя цифровая клавиатура для шагов «номер» и «код» |
+| `_phoneController` / `_codeController` | `TextEditingController` | Системная цифровая клавиатура (как в шторке смены номера) с фильтрацией цифр и обработкой вставки `7`/`8` |
 | `_formatPhone` | method | Маска `(###) ###-##-##` при префиксе `+7` |
-| `_buildStartStep` / `_buildPhoneStep` / `_buildCodeStep` / `_buildNameStep` / `_buildAccessStep` | methods | Экраны шагов: оффер, номер, 4 ячейки кода, имя/город/клиренс, список доступов |
+| `_buildStartStep` / `_buildPhoneStep` / `_buildCodeStep` / `_buildNameStep` / `_buildAccessStep` | methods | Экраны шагов внутри `ClipRect` + `AnimatedSwitcher` (полноэкранный горизонтальный сдвиг листов по направлению); `_HazardTape` рисует диагональную ленту 45° |
 
 ### screens/account_screen.dart
 
@@ -478,14 +493,18 @@ lib/
 | `_loadAppVersion` | method | `PackageInfo.fromPlatform()` → «Дорожный пульс {версия} · сборка {номер}»; при ошибке — резервная строка из кода |
 | `_loadProfile` | method | `ApiService.getUserProfile()` и марка/шины из `SharedPreferences` |
 | `_showEditProfileDialog` | method | Диалог: имя, город, марка и модель, шины, клиренс; сохранение локально, зачёт `car_profile`, `PATCH /auth/me` |
-| `_handleLogout` | method | `ApiService.logout()` → `AuthScreen` (используется и для «Удалить аккаунт») |
+| `_showChangePhoneSheet` / `_ChangePhoneSheet` | method / widget | Нижняя шторка смены номера с OTP-кодом, таймером повтора и автозаполнением dev-кода |
+| `_showThresholdSheet` / `_RecordThresholdSheet` | method / widget | Нижняя шторка выбора порога скорости записи (20–80 км/ч, шаг 5, пресеты) |
+| `_handleLogout` / `_handleDeleteAccount` | methods | Остановка фоновой службы, выход/удаление аккаунта под защитой `_busy`, полная очистка локальных данных аккаунта и переход на `AuthScreen` |
 | `_buildGroupCard` / `_buildRowItem` / `_buildSectionHeader` | methods | Карточки-группы настроек |
 
 ### widgets/
 
 | Сущность | Тип | Назначение |
 |----------|-----|------------|
+| `defect_address.dart` → `DefectAddress` | widget | Подпись места дефекта: сразу `AddressService.fromDefect`, при отсутствии `road_name` догружает через `AddressService.resolve` |
 | `glass_panel.dart` → `GlassPanel` | widget | Blur и полупрозрачный `surf` с рамкой `edge`; параметры `blur`, `opacity`, `borderRadius`, `padding` |
+| `nav_arrow.dart` → `NavArrow` | widget | Маркер «вы здесь»: при известном курсе анимированно поворачивает стрелку (`_ArrowPainter`), без курса — точка |
 | `onboarding_panel.dart` → `OnboardingPanel` | widget | Экран запроса доступов перед первым стартом службы (`onAllow`), анимация fade/slide, «магнитная» кнопка `_MagneticAllowButton` |
 | `theme_mode_selector.dart` → `ThemeModeSelector` | widget | Сегментированный переключатель «Система / Светлая / Тёмная»: пишет в `themeModeNotifier`, цвета только из `context.colors` |
 | `road_ribbon.dart` → `RoadRibbon` / `RibbonSegment` | widget / class | Лента качества из сегментов (`flex`, `color`) с маркером «вы здесь» (`currentPosition`) |
@@ -508,15 +527,15 @@ lib/
 3. Буфер уходит пачками: при ≥ 25 м либо ≥ 5 м за 20 с, плюс принудительно при остановке службы. Транспорт — `ApiService.sendPendingDistance` (порция с `batch_id`) → `sendDistance` → `POST /api/v1/telemetry/distance`; без токена метры остаются в буфере и уходят после входа (`flushPendingDistance`).
 4. Сервис в одной транзакции прибавляет метры к `users.total_distance_meters` и к сегодняшнему дню `user_activity_days`; повтор с тем же `batch_id` ничего не прибавляет; для `anonymous` он только отвечает `200`.
 5. Метры текущей поездки фон пишет в `trip_distance_meters`; если приложение выгрузили из «Недавних», а служба жива, экран «Запись» подключается к ней без перезапуска и показывает сохранённый счётчик.
-5. Зачтённые дефекты считает клиент: `ApiService.sendDefect` увеличивает локальный счётчик **только** при ответе `200`.
-6. `ProfileScreen` синхронизирует серию и награды через `POST /auth/sync-stats`, читает статистику из ответа (пробег, дефекты, рейтинг, процентиль) и прибавляет неотправленный буфер. Рейтинг и бейдж считаются на сервере; локальные формулы в `calculations.dart` используются как оффлайн-фолбэк.
+6. Зачтённые дефекты считает клиент: `ApiService.sendDefectStatus` увеличивает локальный счётчик **только** при ответе `200` без `duplicate`.
+7. `ProfileScreen` и `MapScreen` вызывают `ApiService.getUserStats()`, который отправляет число наград в `POST /auth/sync-stats`, берёт из ответа серверные показатели (пробег, дефекты, рейтинг, процентиль, серию) и прибавляет неотправленный буфер. Рейтинг и бейдж считаются на сервере; локальные формулы в `calculations.dart` используются как оффлайн-фолбэк.
 
 ### Чтение карты и ленты
 
 1. `MapScreen._loadBumps` / `ListScreen._loadBumps` → `ApiService.getBumps()`.
-2. `GET /api/v1/telemetry` → кластеры `pothole` и кластеры линий `rough_road` с `created_at` и `coordinates`.
-3. Карта: `is_confirmed` → цветной `CircleMarker` (цвет и радиус по `max_force`), иначе полый `Marker`; линии рисуются `PolylineLayer` из `coordinates`.
-4. Лента: карточка с адресом (`geocoding`), степенью по `max_force`, счётчиком подтверждений и фильтром периода по `created_at`.
+2. `GET /api/v1/telemetry` → кластеры `pothole` и кластеры линий `rough_road` с `created_at`, `lines` и `coordinates`.
+3. Карта: на зуме `< 13` кластеры группируются через `clusterByGrid`; на крупном зуме `is_confirmed` → цветной `CircleMarker` (цвет и радиус по `defectSeverity`), иначе полый `Marker`, а линии рисуются `PolylineLayer` по `lines` (с фолбэком на `coordinates`).
+4. Лента: карточка с адресом (`DefectAddress`: `road_name` сервера → `geocoding`), степенью по `defectSeverity`, счётчиком подтверждений и фильтром периода по `created_at`.
 
 ### Комментарии к дефекту
 
@@ -526,7 +545,7 @@ lib/
 
 ### Вход
 
-1. `AuthScreen` → `ApiService.requestCode` → код в БД (HMAC) и в SMS; в ответе кода нет, при `MockProvider` он печатается в лог сервиса; при `EXPOSE_OTP=true` код приходит в поле `code`, и `AuthScreen` показывает его над ячейками ввода.
+1. `AuthScreen` → `ApiService.requestCode` → код в БД (HMAC) и в SMS; в ответе кода нет, при `MockProvider` он печатается в лог сервиса; при `EXPOSE_OTP=true` код приходит в поле `code`, `AuthScreen` показывает его в системном уведомлении и с небольшой задержкой автоматически подставляет и проверяет.
 2. `verifyCode` → `AuthResponse`; токены и профиль в `SharedPreferences`.
 3. `is_new_user` → шаг заполнения профиля, иначе сразу `MainScaffold`.
 4. `AuthGate` при следующем запуске видит токен и открывает `MainScaffold`; `getAccessToken()` обновляет access по refresh за минуту до истечения.
@@ -535,14 +554,17 @@ lib/
 
 | Слой | Должен делать | Не должен |
 |------|----------------|-----------|
-| `sensor_service` | Датчики, пороги, трек, одометр, вызов API | UI, тема |
-| `api_service` | HTTP, токены, буфер логов | Виджеты, бизнес-пороги датчиков |
-| Экраны (`*_screen`) | UI и навигация | Дублировать HTTP-логику (только через `ApiService`) |
-| `handler` | HTTP: разбор запроса, коды ответов | SQL и бизнес-правила |
+| `constants`, `calculations`, `detection` | Чистые формулы, пороги и ключи хранилища | `BuildContext`, HTTP, `SharedPreferences`, UI |
+| `sensor_service` | Датчики, пороги, трек, одометр, очередь, вызов `ApiService` | UI, тема, `BuildContext` |
+| `api_service` | HTTP, токены, буфер логов, контракты API | Виджеты, бизнес-пороги датчиков |
+| `achievement_service`, `address_service`, `theme_store` | Локальная доменная логика и кэш/prefs | Прямые HTTP-вызовы в обход `ApiService`, UI |
+| Экраны и виджеты (`*_screen`, `screens/`, `widgets/`) | UI, локальный `State` и навигация | Дублировать HTTP-логику (только через `ApiService`), хардкодить цвета темы |
+| `config` | Чтение и валидация ENV | Бизнес-логика |
+| `handler` | HTTP: разбор запроса, коды ответов, `RateLimit` | SQL и бизнес-правила |
 | `service` | Бизнес-логика: нормализация, кластеры, OTP, JWT | Формирование HTTP-ответов |
 | `models` | DTO и JSON-теги | Логика и доступ к БД |
-| `database` | Пул соединений и схема | HTTP и бизнес-логика |
+| `database` | Пул соединений, схема и backfill | HTTP и бизнес-логика |
 | `osrm` | Внешний HTTP с timeout и fallback | Знание о схеме БД |
 | `sms` | Отправка кода: `GateProvider` для боевой отправки, `MockProvider` для разработки | Знание о БД и HTTP-слое API |
 
-При добавлении файла или публичной функции — обновите этот документ.
+При добавлении файла или публичной функции — обновите этот документ (правила разработки и стиль кода — в [AGENTS.md](../AGENTS.md)).

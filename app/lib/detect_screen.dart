@@ -8,13 +8,14 @@ import 'package:geolocator/geolocator.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 
 import 'api_service.dart';
+import 'app_theme.dart';
 import 'constants.dart';
 import 'detection.dart';
-import 'app_theme.dart';
+import 'fresh_prefs.dart';
 import 'gps.dart';
+import 'recording_settings.dart';
 import 'sensor_service.dart';
 import 'widgets/onboarding_panel.dart';
-import 'fresh_prefs.dart';
 
 class DetectScreen extends StatefulWidget {
   const DetectScreen({super.key});
@@ -24,6 +25,8 @@ class DetectScreen extends StatefulWidget {
 }
 
 class _DetectScreenState extends State<DetectScreen> {
+  static bool _batteryPromptShown = false;
+
   bool _isActive = false;
 
   StreamSubscription<Position>? _positionStream;
@@ -108,14 +111,14 @@ class _DetectScreenState extends State<DetectScreen> {
       if (!mounted) return;
       Navigator.push(
         context,
-        MaterialPageRoute(
-          builder: (context) => OnboardingPanel(
+        polotnoRoute(
+          OnboardingPanel(
             onAllow: () async {
               await _initForegroundTask();
               if (!_isActive) {
                 _toggleTracking();
               }
-              if (context.mounted) {
+              if (mounted) {
                 Navigator.pop(context);
               }
             },
@@ -128,7 +131,11 @@ class _DetectScreenState extends State<DetectScreen> {
   Future<void> _initForegroundTask() async {
     await Geolocator.requestPermission();
     await FlutterForegroundTask.requestNotificationPermission();
-    await FlutterForegroundTask.requestIgnoreBatteryOptimization();
+    if (!_batteryPromptShown &&
+        !await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
+      _batteryPromptShown = true;
+      await FlutterForegroundTask.requestIgnoreBatteryOptimization();
+    }
 
     FlutterForegroundTask.init(
       androidNotificationOptions: AndroidNotificationOptions(
@@ -199,8 +206,11 @@ class _DetectScreenState extends State<DetectScreen> {
                   builder: (context, meters, child) => _buildOdometerCard(colors, meters),
                 ),
                 ValueListenableBuilder<double>(
-                  valueListenable: _speedKmh,
-                  builder: (context, speed, child) => _buildGateBanner(colors, speed),
+                  valueListenable: minRecordSpeedNotifier,
+                  builder: (context, minSpeed, _) => ValueListenableBuilder<double>(
+                    valueListenable: _speedKmh,
+                    builder: (context, speed, _) => _buildGateBanner(colors, speed, minSpeed),
+                  ),
                 ),
                 _VibrationScope(speedKmh: _speedKmh),
                 _buildTerminal(colors),
@@ -348,8 +358,9 @@ class _DetectScreenState extends State<DetectScreen> {
     );
   }
 
-  Widget _buildGateBanner(PolotnoColors colors, double speedKmh) {
-    final bool isAboveThreshold = speedKmh >= kMinDefectSpeedKmh;
+  Widget _buildGateBanner(PolotnoColors colors, double speedKmh, double minSpeedKmh) {
+    final bool isAboveThreshold = speedKmh >= minSpeedKmh;
+    final thresholdLabel = minSpeedKmh.round();
 
     return Container(
       margin: const EdgeInsets.fromLTRB(20, 10, 20, 0),
@@ -383,7 +394,7 @@ class _DetectScreenState extends State<DetectScreen> {
                 ),
                 children: isAboveThreshold
                     ? [
-                        const TextSpan(text: "Скорость выше 20 км/ч — "),
+                        TextSpan(text: "Скорость выше $thresholdLabel км/ч — "),
                         TextSpan(
                           text: "удары ям записываются",
                           style: TextStyle(
@@ -394,9 +405,9 @@ class _DetectScreenState extends State<DetectScreen> {
                         const TextSpan(text: "."),
                       ]
                     : [
-                        const TextSpan(
+                        TextSpan(
                           text:
-                              "Пробег пишется на любой скорости (пешком и авто). Запись ударов полотна включится от 20 км/ч.",
+                              "Пробег пишется на любой скорости (пешком и авто). Запись ударов полотна включится от $thresholdLabel км/ч.",
                         ),
                       ],
               ),

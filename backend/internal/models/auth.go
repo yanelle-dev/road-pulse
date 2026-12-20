@@ -55,6 +55,11 @@ type AuthResponse struct {
 	IsNewUser    bool        `json:"is_new_user"`
 }
 
+type ChangePhoneResponse struct {
+	AccessToken string      `json:"access_token"`
+	User        UserProfile `json:"user"`
+}
+
 type UpdateProfilePayload struct {
 	Name         *string `json:"name,omitempty"`
 	City         *string `json:"city,omitempty"`

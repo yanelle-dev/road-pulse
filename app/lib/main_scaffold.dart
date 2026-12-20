@@ -15,35 +15,108 @@ class MainScaffold extends StatefulWidget {
   State<MainScaffold> createState() => MainScaffoldState();
 }
 
-class MainScaffoldState extends State<MainScaffold> {
+class MainScaffoldState extends State<MainScaffold>
+    with SingleTickerProviderStateMixin {
   int _currentIndex = 0;
-
-  void switchTab(int index) {
-    if (index >= 0 && index < 4) {
-      setState(() => _currentIndex = index);
-    }
-  }
+  int _prevIndex = 0;
+  double _slideDir = 1.0;
+  late final AnimationController _tabAnim;
+  late final Animation<double> _tabProgress;
+  late final List<Widget> _screens;
 
   @override
-  Widget build(BuildContext context) {
-    final screens = [
+  void initState() {
+    super.initState();
+    _screens = [
       MapScreen(onNavigateToTab: switchTab),
       const ListScreen(),
       const DetectScreen(),
       const ProfileScreen(),
     ];
+    _tabAnim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 320),
+      value: 1.0,
+    );
+    _tabProgress = CurvedAnimation(parent: _tabAnim, curve: kPolotnoEase);
+    _tabAnim.addStatusListener((status) {
+      if (status == AnimationStatus.completed && mounted) {
+        setState(() => _prevIndex = _currentIndex);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _tabAnim.dispose();
+    super.dispose();
+  }
+
+  void switchTab(int index) {
+    if (index < 0 || index >= _screens.length || index == _currentIndex) return;
+    setState(() {
+      _prevIndex = _currentIndex;
+      _slideDir = index > _currentIndex ? 1.0 : -1.0;
+      _currentIndex = index;
+    });
+    _tabAnim.forward(from: 0.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isAnimating = _prevIndex != _currentIndex;
 
     return Scaffold(
       extendBody: true,
-      body: IndexedStack(
-        index: _currentIndex,
-        children: [
-
-          for (var i = 0; i < screens.length; i++)
-            TickerMode(enabled: i == _currentIndex, child: screens[i]),
-        ],
+      body: ClipRect(
+        child: Stack(
+          children: [
+            for (var i = 0; i < _screens.length; i++)
+              _buildTabLayer(
+                index: i,
+                isCurrent: i == _currentIndex,
+                isPrev: isAnimating && i == _prevIndex,
+                child: _screens[i],
+              ),
+          ],
+        ),
       ),
       bottomNavigationBar: _buildBottomNav(context),
+    );
+  }
+
+  Widget _buildTabLayer({
+    required int index,
+    required bool isCurrent,
+    required bool isPrev,
+    required Widget child,
+  }) {
+    final visible = isCurrent || isPrev;
+    final subtree = Offstage(
+      offstage: !visible,
+      child: IgnorePointer(
+        ignoring: !isCurrent,
+        child: TickerMode(enabled: isCurrent, child: child),
+      ),
+    );
+
+    return AnimatedBuilder(
+      key: ValueKey(index),
+      animation: _tabProgress,
+      child: subtree,
+      builder: (context, cached) {
+        final double dx;
+        if (!visible) {
+          dx = 0.0;
+        } else {
+          final p = _tabProgress.value;
+          dx = isCurrent ? (1.0 - p) * _slideDir : -p * _slideDir;
+        }
+        return FractionalTranslation(
+          translation: Offset(dx, 0),
+          child: cached,
+        );
+      },
     );
   }
 

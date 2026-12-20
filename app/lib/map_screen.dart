@@ -3,9 +3,9 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
-import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:latlong2/latlong.dart' hide Path;
+import 'package:yandex_maps_mapkit_lite/mapkit.dart' as ymk;
+import 'package:yandex_maps_mapkit_lite/yandex_map.dart';
 
 import 'address_service.dart';
 import 'api_service.dart';
@@ -13,8 +13,36 @@ import 'app_theme.dart';
 import 'calculations.dart';
 import 'gps.dart';
 import 'pothole_details_screen.dart';
-import 'widgets/nav_arrow.dart';
+import 'widgets/map_icons.dart';
 import 'widgets/road_ribbon.dart';
+
+final class _CameraListener implements ymk.MapCameraListener {
+  _CameraListener(this.onChanged);
+
+  final void Function(ymk.CameraPosition position) onChanged;
+
+  @override
+  void onCameraPositionChanged(
+    ymk.Map map,
+    ymk.CameraPosition cameraPosition,
+    ymk.CameraUpdateReason cameraUpdateReason,
+    bool finished,
+  ) {
+    onChanged(cameraPosition);
+  }
+}
+
+final class _ClusterTapListener implements ymk.MapObjectTapListener {
+  _ClusterTapListener(this.onTap);
+
+  final void Function(ymk.MapObject mapObject) onTap;
+
+  @override
+  bool onMapObjectTap(ymk.MapObject mapObject, ymk.Point point) {
+    onTap(mapObject);
+    return true;
+  }
+}
 
 class MapScreen extends StatefulWidget {
   final void Function(int tabIndex)? onNavigateToTab;
@@ -26,34 +54,37 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
-
   static const double _minHeadingSpeedMs = 1.5;
-
   static const double _minZoom = 3.0;
   static const double _maxZoom = 19.0;
-
   static const double _clusterMaxZoom = 13.0;
   static const double _clusterCellPx = 64.0;
   static const Duration _nearestRefresh = Duration(seconds: 5);
-  static final LatLngBounds _worldBounds =
-      LatLngBounds(const LatLng(-85.05, -180), const LatLng(85.05, 180));
+  static const ymk.Point _defaultCenter = ymk.Point(
+    latitude: 55.751244,
+    longitude: 37.618423,
+  );
 
-  final MapController _mapController = MapController();
+  ymk.MapWindow? _mapWindow;
+  ymk.MapObjectCollection? _defectObjects;
+  ymk.MapObjectCollection? _userObjects;
+  ymk.PlacemarkMapObject? _userPlacemark;
+  late final _CameraListener _cameraListener;
+  late final _ClusterTapListener _clusterTapListener;
+
   List<dynamic> _bumps = [];
-  LatLng? _myLocation;
+  ymk.Point? _myLocation;
   double? _headingDeg;
   double _currentSpeedKmh = 0.0;
   bool _isServiceRunning = false;
   StreamSubscription<Position>? _positionStream;
   late Future<UserStats> _statsFuture;
 
-
   int? _clusterZoom;
   bool _layersDirty = true;
   PolotnoColors? _layersColors;
-  List<Polyline> _polylines = const [];
-  List<CircleMarker> _circles = const [];
-  List<Marker> _defectMarkers = const [];
+  bool? _appliedNightMode;
+  double _devicePixelRatio = 2.0;
 
   List<Map<String, dynamic>> _nearest = const [];
   DateTime _nearestAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -61,6 +92,8 @@ class _MapScreenState extends State<MapScreen> {
   @override
   void initState() {
     super.initState();
+    _cameraListener = _CameraListener(_onCameraChanged);
+    _clusterTapListener = _ClusterTapListener(_onClusterTap);
     _statsFuture = ApiService.getUserStats();
     _loadBumps();
     _locateUser();
@@ -70,13 +103,17 @@ class _MapScreenState extends State<MapScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-
+    _devicePixelRatio = MediaQuery.devicePixelRatioOf(context).clamp(1.5, 3.0);
     _setGpsListening(TickerMode.valuesOf(context).enabled);
   }
 
   @override
   void dispose() {
     _positionStream?.cancel();
+    final map = _mapWindow?.map;
+    if (map != null && map.isValid()) {
+      map.removeCameraListener(_cameraListener);
+    }
     super.dispose();
   }
 
@@ -87,9 +124,8 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
-
   void _applyPosition(Position pos) {
-    _myLocation = LatLng(pos.latitude, pos.longitude);
+    _myLocation = ymk.Point(latitude: pos.latitude, longitude: pos.longitude);
     _currentSpeedKmh = (pos.speed * 3.6).clamp(0.0, 999.0);
 
     if (pos.speed < _minHeadingSpeedMs || pos.heading < 0) return;
@@ -116,8 +152,11 @@ class _MapScreenState extends State<MapScreen> {
       if (!mounted) return;
       setState(() {
         _applyPosition(pos);
-        if (DateTime.now().difference(_nearestAt) > _nearestRefresh) _refreshNearest();
+        if (DateTime.now().difference(_nearestAt) > _nearestRefresh) {
+          _refreshNearest();
+        }
       });
+      _syncUserLocation(context.colors);
     }, onError: (_) {});
   }
 
@@ -131,39 +170,91 @@ class _MapScreenState extends State<MapScreen> {
     final scored = <(double, dynamic)>[
       for (final b in _bumps)
         if (_pointOf(b) case final p?)
-          (Geolocator.distanceBetween(me.latitude, me.longitude, p.latitude, p.longitude), b),
+          (
+            Geolocator.distanceBetween(
+              me.latitude,
+              me.longitude,
+              p.latitude,
+              p.longitude,
+            ),
+            b,
+          ),
     ]..sort((a, b) => a.$1.compareTo(b.$1));
     _nearest = [
       for (final (dist, b) in scored.take(3)) {...b, 'calc_distance_m': dist},
     ];
   }
 
-  void _onCameraChanged(MapCamera camera, bool hasGesture) {
+  void _onMapCreated(ymk.MapWindow mapWindow) {
+    _mapWindow = mapWindow;
+    final map = mapWindow.map;
+    map.cameraBounds.setMinZoomPreference(_minZoom);
+    map.cameraBounds.setMaxZoomPreference(_maxZoom);
+    map.addCameraListener(_cameraListener);
+
+    _defectObjects = map.mapObjects.addCollection();
+    _userObjects = map.mapObjects.addCollection();
+    _userPlacemark = null;
+
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    map.nightModeEnabled = isDark;
+    _appliedNightMode = isDark;
+
+    final target = _myLocation ?? _defaultCenter;
+    final zoom = _myLocation != null ? 15.0 : 14.0;
+    map.move(ymk.CameraPosition(target, zoom: zoom, azimuth: 0, tilt: 0));
+
+    _layersDirty = true;
+    _syncDefectLayers(context.colors);
+    _syncUserLocation(context.colors);
+  }
+
+  void _onCameraChanged(ymk.CameraPosition camera) {
     final zoom = camera.zoom < _clusterMaxZoom ? camera.zoom.floor() : null;
     if (zoom == _clusterZoom) return;
+    _clusterZoom = zoom;
+    _layersDirty = true;
+    if (mounted) {
+      _syncDefectLayers(context.colors);
+    }
+  }
 
-    Future.microtask(() {
-      if (!mounted || zoom == _clusterZoom) return;
-      setState(() {
-        _clusterZoom = zoom;
-        _layersDirty = true;
-      });
-    });
+  void _onClusterTap(ymk.MapObject mapObject) {
+    final data = mapObject.userData;
+    if (data is! (ymk.Point, double)) return;
+    final map = _mapWindow?.map;
+    if (map == null || !map.isValid()) return;
+    map.move(
+      ymk.CameraPosition(data.$1, zoom: data.$2, azimuth: 0, tilt: 0),
+      animation: const ymk.Animation(
+        type: ymk.AnimationType.Smooth,
+        duration: 0.3,
+      ),
+    );
   }
 
   Future<void> _locateUser() async {
     try {
-      Position pos = await Geolocator.getCurrentPosition(
+      final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
         ),
       );
-      if (mounted) {
-        setState(() {
-          _applyPosition(pos);
-          _refreshNearest();
-        });
-        _mapController.move(_myLocation!, 15.0);
+      if (!mounted) return;
+      setState(() {
+        _applyPosition(pos);
+        _refreshNearest();
+      });
+      _syncUserLocation(context.colors);
+      final map = _mapWindow?.map;
+      if (map != null && map.isValid() && _myLocation != null) {
+        map.move(
+          ymk.CameraPosition(_myLocation!, zoom: 15.0, azimuth: 0, tilt: 0),
+          animation: const ymk.Animation(
+            type: ymk.AnimationType.Smooth,
+            duration: 0.35,
+          ),
+        );
       }
     } catch (e) {
       debugPrint("Не удалось получить GPS: $e");
@@ -173,13 +264,13 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _loadBumps() async {
     try {
       final bumps = await ApiService.getBumps();
-      if (mounted) {
-        setState(() {
-          _bumps = bumps;
-          _layersDirty = true;
-          _refreshNearest();
-        });
-      }
+      if (!mounted) return;
+      setState(() {
+        _bumps = bumps;
+        _layersDirty = true;
+        _refreshNearest();
+      });
+      _syncDefectLayers(context.colors);
     } catch (e) {
       debugPrint("Не удалось загрузить ямы: $e");
     }
@@ -188,8 +279,7 @@ class _MapScreenState extends State<MapScreen> {
   Color _severityColor(PolotnoColors colors, int severity) =>
       severity == 3 ? colors.s3 : (severity == 2 ? colors.s2 : colors.s1);
 
-
-  List<List<LatLng>> _linesOf(dynamic bump) {
+  List<List<ymk.Point>> _linesOf(dynamic bump) {
     if (bump['defect_type'] != 'rough_road') return const [];
 
     final rawLines = bump['lines'];
@@ -197,233 +287,190 @@ class _MapScreenState extends State<MapScreen> {
         ? rawLines
         : [bump['coordinates']];
 
-    final result = <List<LatLng>>[];
+    final result = <List<ymk.Point>>[];
     for (final source in sources) {
       if (source is! List) continue;
-      final points = <LatLng>[
+      final points = <ymk.Point>[
         for (final pt in source)
           if (pt is List && pt.length >= 2)
-            LatLng((pt[0] as num).toDouble(), (pt[1] as num).toDouble()),
+            ymk.Point(
+              latitude: (pt[0] as num).toDouble(),
+              longitude: (pt[1] as num).toDouble(),
+            ),
       ];
       if (points.length >= 2) result.add(points);
     }
     return result;
   }
 
-
-  LatLng? _pointOf(dynamic bump) {
+  ymk.Point? _pointOf(dynamic bump) {
     final lat = bump['lat'] ?? bump['latitude'];
     final lon = bump['lon'] ?? bump['longitude'];
     if (lat is num && lon is num && (lat != 0 || lon != 0)) {
-      return LatLng(lat.toDouble(), lon.toDouble());
+      return ymk.Point(latitude: lat.toDouble(), longitude: lon.toDouble());
     }
     final lines = _linesOf(bump);
     return lines.isEmpty ? null : lines.first.first;
   }
 
-  void _ensureLayers(PolotnoColors colors) {
+  void _syncTheme(bool isDark) {
+    final map = _mapWindow?.map;
+    if (map == null || !map.isValid() || _appliedNightMode == isDark) return;
+    map.nightModeEnabled = isDark;
+    _appliedNightMode = isDark;
+  }
+
+  void _syncDefectLayers(PolotnoColors colors) {
+    final collection = _defectObjects;
+    if (collection == null || !collection.isValid()) return;
     if (!_layersDirty && identical(colors, _layersColors)) return;
     _layersDirty = false;
     _layersColors = colors;
 
+    collection.clear();
+
     final zoom = _clusterZoom;
     if (zoom != null) {
-      _polylines = const [];
-      _circles = const [];
-      _defectMarkers = _buildClusterMarkers(colors, zoom);
-    } else {
-      _polylines = _buildPolylines(colors);
-      _circles = _buildCircles(colors);
-      _defectMarkers = _buildMarkers(colors);
-    }
-  }
-
-  List<Marker> _buildClusterMarkers(PolotnoColors colors, int zoom) {
-    final clusters = clusterByGrid(
-      [
-        for (final b in _bumps)
-          if (_pointOf(b) case final p?)
-            (lat: p.latitude, lon: p.longitude, severity: defectSeverity(b)),
-      ],
-      zoom: zoom,
-      cellPx: _clusterCellPx,
-    );
-    return [for (final c in clusters) _buildClusterMarker(colors, c, zoom)];
-  }
-
-  Marker _buildClusterMarker(PolotnoColors colors, GridCluster cluster, int zoom) {
-    final point = LatLng(cluster.lat, cluster.lon);
-    final double size = switch (cluster.count) {
-      1 => 14.0,
-      < 10 => 30.0,
-      < 100 => 36.0,
-      _ => 44.0,
-    };
-
-    return Marker(
-      point: point,
-      width: size,
-      height: size,
-      child: GestureDetector(
-        onTap: () => _mapController.move(point, (zoom + 2.0).clamp(_minZoom, _clusterMaxZoom)),
-        child: Container(
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: _severityColor(colors, cluster.maxSeverity),
-            shape: BoxShape.circle,
-            border: Border.all(color: colors.asphalt, width: 2),
+      final clusters = clusterByGrid(
+        [
+          for (final b in _bumps)
+            if (_pointOf(b) case final p?)
+              (lat: p.latitude, lon: p.longitude, severity: defectSeverity(b)),
+        ],
+        zoom: zoom,
+        cellPx: _clusterCellPx,
+      );
+      for (final c in clusters) {
+        final point = ymk.Point(latitude: c.lat, longitude: c.lon);
+        final double size = switch (c.count) {
+          1 => 14.0,
+          < 10 => 30.0,
+          < 100 => 36.0,
+          _ => 44.0,
+        };
+        final placemark = collection.addPlacemarkWithImageStyle(
+          point,
+          MapIcons.cluster(
+            count: c.count,
+            fill: _severityColor(colors, c.maxSeverity),
+            stroke: colors.asphalt,
+            textColor: colors.asphalt,
+            size: size,
+            dpr: _devicePixelRatio,
           ),
-          child: cluster.count == 1
-              ? null
-              : Text(
-                  '${cluster.count}',
-                  maxLines: 1,
-                  style: TextStyle(
-                    fontFamily: AppTheme.fontMono,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    color: colors.asphalt,
-                  ),
-                ),
-        ),
-      ),
-    );
-  }
+          const ymk.IconStyle(zIndex: 3.0),
+        );
+        placemark.userData = (point, (zoom + 2.0).clamp(_minZoom, _clusterMaxZoom));
+        placemark.addTapListener(_clusterTapListener);
+      }
+      return;
+    }
 
-  List<Polyline> _buildPolylines(PolotnoColors colors) {
-    final List<Polyline> polylines = [];
+    final hollowIcon = MapIcons.hollowDot(
+      stroke: colors.ink3,
+      dpr: _devicePixelRatio,
+    );
 
     for (final b in _bumps) {
       final lines = _linesOf(b);
-      if (lines.isEmpty) continue;
-
       final bool isConfirmed = b['is_confirmed'] ?? false;
-      final lineColor = _severityColor(colors, defectSeverity(b));
+      final severity = defectSeverity(b);
+      final color = _severityColor(colors, severity);
 
-      for (final points in lines) {
-        polylines.add(
-          Polyline(
-            points: points,
+      if (lines.isNotEmpty) {
+        for (final points in lines) {
+          final polyline = collection.addPolylineWithGeometry(
+            ymk.Polyline(points),
+          );
+          polyline.style = ymk.LineStyle(
             strokeWidth: isConfirmed ? 5.0 : 3.5,
-            color: isConfirmed ? lineColor : lineColor.withValues(alpha: 0.65),
-            borderColor: colors.asphalt,
-            borderStrokeWidth: isConfirmed ? 1.5 : 0.0,
-          ),
+            outlineColor: colors.asphalt,
+            outlineWidth: isConfirmed ? 1.5 : 0.0,
+          );
+          polyline.setStrokeColor(
+            isConfirmed ? color : color.withValues(alpha: 0.65),
+          );
+        }
+        continue;
+      }
+
+      final lat = (b['lat'] ?? b['latitude'] ?? 0.0).toDouble();
+      final lon = (b['lon'] ?? b['longitude'] ?? 0.0).toDouble();
+      final point = ymk.Point(latitude: lat, longitude: lon);
+
+      if (isConfirmed) {
+        final double radius = severity == 3 ? 16.0 : (severity == 2 ? 12.0 : 10.0);
+        final circle = collection.addCircle(ymk.Circle(point, radius: radius));
+        circle.fillColor = color;
+        circle.strokeColor = colors.asphalt;
+        circle.strokeWidth = 2.0;
+      } else {
+        collection.addPlacemarkWithImageStyle(
+          point,
+          hollowIcon,
+          const ymk.IconStyle(zIndex: 1.0),
         );
       }
     }
-
-    return polylines;
   }
 
-  List<CircleMarker> _buildCircles(PolotnoColors colors) {
-    final List<CircleMarker> circles = [];
+  void _syncUserLocation(PolotnoColors colors) {
+    final collection = _userObjects;
+    final me = _myLocation;
+    if (collection == null || !collection.isValid() || me == null) return;
 
-    for (final b in _bumps) {
-      final bool isConfirmed = b['is_confirmed'] ?? false;
-      if (!isConfirmed) continue;
-
-
-      if (_linesOf(b).isNotEmpty) continue;
-
-      final double lat = (b['lat'] ?? b['latitude'] ?? 0.0).toDouble();
-      final double lon = (b['lon'] ?? b['longitude'] ?? 0.0).toDouble();
-      final LatLng point = LatLng(lat, lon);
-
-      final severity = defectSeverity(b);
-      final bumpColor = _severityColor(colors, severity);
-      final double radius = severity == 3 ? 16.0 : (severity == 2 ? 12.0 : 10.0);
-
-      circles.add(
-        CircleMarker(
-          point: point,
-          color: bumpColor,
-          borderStrokeWidth: 2,
-          borderColor: colors.asphalt,
-          useRadiusInMeter: true,
-          radius: radius,
+    final placemark = _userPlacemark ??= collection.addPlacemark();
+    placemark.geometry = me;
+    final heading = _headingDeg;
+    if (heading == null) {
+      placemark.direction = 0;
+      placemark.setIconWithStyle(
+        MapIcons.userDot(
+          fill: colors.mark,
+          outline: colors.asphalt,
+          dpr: _devicePixelRatio,
+        ),
+        const ymk.IconStyle(
+          flat: true,
+          rotationType: ymk.RotationType.NoRotation,
+          zIndex: 10.0,
+        ),
+      );
+    } else {
+      placemark.direction = heading;
+      placemark.setIconWithStyle(
+        MapIcons.userArrow(
+          fill: colors.mark,
+          outline: colors.asphalt,
+          dpr: _devicePixelRatio,
+        ),
+        const ymk.IconStyle(
+          flat: true,
+          rotationType: ymk.RotationType.Rotate,
+          zIndex: 10.0,
         ),
       );
     }
-
-    return circles;
-  }
-
-  List<Marker> _buildMarkers(PolotnoColors colors) {
-    final List<Marker> unconfirmedMarkers = [];
-
-    for (final b in _bumps) {
-      final bool isConfirmed = b['is_confirmed'] ?? false;
-      if (isConfirmed) continue;
-
-      if (_linesOf(b).isNotEmpty) continue;
-
-      final double lat = (b['lat'] ?? b['latitude'] ?? 0.0).toDouble();
-      final double lon = (b['lon'] ?? b['longitude'] ?? 0.0).toDouble();
-      final LatLng point = LatLng(lat, lon);
-
-      unconfirmedMarkers.add(
-        Marker(
-          point: point,
-          width: 22,
-          height: 22,
-          child: Container(
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              border: Border.all(color: colors.ink3, width: 2),
-            ),
-          ),
-        ),
-      );
-    }
-
-    return unconfirmedMarkers;
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    _ensureLayers(colors);
+    if (_mapWindow != null) {
+      _syncTheme(isDark);
+      _syncDefectLayers(colors);
+      _syncUserLocation(colors);
+    }
 
     return Scaffold(
       backgroundColor: colors.voidBg,
       body: Stack(
         children: [
-          FlutterMap(
-            mapController: _mapController,
-            options: MapOptions(
-              initialCenter: const LatLng(55.751244, 37.618423),
-              initialZoom: 14.0,
-              minZoom: _minZoom,
-              maxZoom: _maxZoom,
-
-              cameraConstraint: CameraConstraint.contain(bounds: _worldBounds),
-              onPositionChanged: _onCameraChanged,
-            ),
-            children: [
-              TileLayer(
-                urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                userAgentPackageName: 'com.roadpulse.app',
-                tileBuilder: isDark ? darkModeTileBuilder : null,
-                maxNativeZoom: 19,
-              ),
-              if (_polylines.isNotEmpty) PolylineLayer(polylines: _polylines),
-              if (_circles.isNotEmpty) CircleLayer(circles: _circles),
-              MarkerLayer(markers: _defectMarkers),
-              if (_myLocation != null)
-                MarkerLayer(
-                  markers: [
-                    Marker(
-                      point: _myLocation!,
-                      width: NavArrow.size,
-                      height: NavArrow.size,
-                      child: NavArrow(headingDeg: _headingDeg),
-                    ),
-                  ],
-                ),
-            ],
-          ),
+          if (isMapkitReady)
+            YandexMap(onMapCreated: _onMapCreated)
+          else
+            buildMapkitPlaceholder(colors),
           Positioned(top: 54, left: 16, child: _buildRecordCapsule(colors)),
           Positioned(
             top: 106,
@@ -655,9 +702,18 @@ class _MapScreenState extends State<MapScreen> {
                 segments: severities.isEmpty
                     ? [RibbonSegment(flex: 1, color: colors.s1)]
                     : [
-                        RibbonSegment(flex: smoothCount / severities.length, color: colors.s1),
-                        RibbonSegment(flex: mediumCount / severities.length, color: colors.s2),
-                        RibbonSegment(flex: hardCount / severities.length, color: colors.s3),
+                        RibbonSegment(
+                          flex: smoothCount / severities.length,
+                          color: colors.s1,
+                        ),
+                        RibbonSegment(
+                          flex: mediumCount / severities.length,
+                          color: colors.s2,
+                        ),
+                        RibbonSegment(
+                          flex: hardCount / severities.length,
+                          color: colors.s3,
+                        ),
                       ],
               ),
               const SizedBox(height: 16),
@@ -710,7 +766,9 @@ class _MapScreenState extends State<MapScreen> {
                   padding: const EdgeInsets.symmetric(vertical: 24),
                   child: Center(
                     child: Text(
-                      _bumps.isEmpty ? "Данные загружаются..." : "Поблизости дефектов не обнаружено",
+                      _bumps.isEmpty
+                          ? "Данные загружаются..."
+                          : "Поблизости дефектов не обнаружено",
                       style: TextStyle(
                         fontFamily: AppTheme.fontUi,
                         fontSize: 13,
@@ -724,19 +782,27 @@ class _MapScreenState extends State<MapScreen> {
                   final lat = (bump['lat'] ?? bump['latitude'] ?? 0.0).toDouble();
                   final lon = (bump['lon'] ?? bump['longitude'] ?? 0.0).toDouble();
                   final distM = (bump['calc_distance_m'] as double?) ?? 0.0;
-                  final distStr = distM >= 1000 ? "${(distM / 1000).toStringAsFixed(1)} км" : "${distM.round()} м";
+                  final distStr = distM >= 1000
+                      ? "${(distM / 1000).toStringAsFixed(1)} км"
+                      : "${distM.round()} м";
                   final confirms = bump['total_hits'] ?? bump['unique_users'] ?? 1;
                   final severity = defectSeverity(bump);
 
                   return _buildDefectRow(
                     colors: colors,
-                    title: bump['defect_type'] == 'rough_road' ? "Неровная дорога" : "Дефект полотна",
+                    title: bump['defect_type'] == 'rough_road'
+                        ? "Неровная дорога"
+                        : "Дефект полотна",
                     coord: AddressService.fromDefect(bump) ??
                         "${lat.toStringAsFixed(4)}, ${lon.toStringAsFixed(4)}",
                     time: distStr,
-                    levelText: severity == 3 ? "ЖЁСТКО" : (severity == 2 ? "ЗАМЕТНО" : "РОВНО"),
+                    levelText: severity == 3
+                        ? "ЖЁСТКО"
+                        : (severity == 2 ? "ЗАМЕТНО" : "РОВНО"),
                     levelColor: _severityColor(colors, severity),
-                    levelBg: severity == 3 ? colors.s3Soft : (severity == 2 ? colors.s2Soft : colors.s1Soft),
+                    levelBg: severity == 3
+                        ? colors.s3Soft
+                        : (severity == 2 ? colors.s2Soft : colors.s1Soft),
                     confirms: confirms,
                     rawDefect: bump,
                   );
@@ -831,9 +897,7 @@ class _MapScreenState extends State<MapScreen> {
       onTap: () {
         Navigator.push(
           context,
-          MaterialPageRoute(
-            builder: (_) => PotholeDetailsScreen(defect: rawDefect),
-          ),
+          polotnoRoute(PotholeDetailsScreen(defect: rawDefect)),
         );
       },
       child: Container(

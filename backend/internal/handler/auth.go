@@ -102,6 +102,36 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
 
+func (h *AuthHandler) RequestPhoneChangeCode(w http.ResponseWriter, r *http.Request) {
+	var payload models.RequestCodePayload
+	if err := decodeJSON(w, r, &payload); err != nil || payload.Phone == "" {
+		respondDetail(w, http.StatusBadRequest, "Укажите корректный номер телефона")
+		return
+	}
+
+	resp, err := h.service.RequestPhoneChangeCode(r.Context(), userIDFrom(r), payload.Phone)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
+func (h *AuthHandler) ConfirmPhoneChange(w http.ResponseWriter, r *http.Request) {
+	var payload models.VerifyCodePayload
+	if err := decodeJSON(w, r, &payload); err != nil || payload.Phone == "" || payload.Code == "" {
+		respondDetail(w, http.StatusBadRequest, "Передайте новый номер телефона и код")
+		return
+	}
+
+	resp, err := h.service.ChangePhone(r.Context(), userIDFrom(r), payload.Phone, payload.Code)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
 func (h *AuthHandler) SyncStats(w http.ResponseWriter, r *http.Request) {
 	var payload models.SyncStatsPayload
 	if err := decodeJSON(w, r, &payload); err != nil {

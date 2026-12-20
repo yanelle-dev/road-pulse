@@ -200,6 +200,41 @@ extension PolotnoThemeContext on BuildContext {
       Theme.of(this).extension<PolotnoColors>() ?? PolotnoColors.light;
 }
 
+const Curve kPolotnoEase = Cubic(0.23, 1.0, 0.32, 1.0);
+
+Route<T> polotnoRoute<T>(Widget page) {
+  return PageRouteBuilder<T>(
+    transitionDuration: const Duration(milliseconds: 340),
+    reverseTransitionDuration: const Duration(milliseconds: 320),
+    pageBuilder: (context, animation, secondaryAnimation) => page,
+    transitionsBuilder: (context, animation, secondaryAnimation, child) {
+      final inCurved = CurvedAnimation(
+        parent: animation,
+        curve: kPolotnoEase,
+        reverseCurve: kPolotnoEase.flipped,
+      );
+      final outCurved = CurvedAnimation(
+        parent: secondaryAnimation,
+        curve: kPolotnoEase,
+        reverseCurve: kPolotnoEase.flipped,
+      );
+      return SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(1.0, 0),
+          end: Offset.zero,
+        ).animate(inCurved),
+        child: SlideTransition(
+          position: Tween<Offset>(
+            begin: Offset.zero,
+            end: const Offset(-1.0, 0),
+          ).animate(outCurved),
+          child: child,
+        ),
+      );
+    },
+  );
+}
+
 class AppTheme {
   static const String fontUi = 'Onest';
   static const String fontDisplay = 'Unbounded';

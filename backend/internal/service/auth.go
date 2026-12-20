@@ -20,6 +20,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -61,6 +62,8 @@ var (
 	ErrInvalidProfile  = errors.New("некорректные данные профиля")
 	ErrInvalidToken    = errors.New("недействительный токен авторизации")
 	ErrUserNotFound    = errors.New("пользователь не найден")
+	ErrSamePhone       = errors.New("новый номер совпадает с текущим")
+	ErrPhoneTaken      = errors.New("этот номер уже привязан к другому аккаунту")
 )
 
 type AuthService struct {
@@ -141,12 +144,7 @@ func generateOTP() (string, error) {
 
 
 
-func (s *AuthService) RequestCode(ctx context.Context, rawPhone string) (*models.RequestCodeResponse, error) {
-	phone := s.normalizePhone(rawPhone)
-	if !validPhone(phone) {
-		return nil, ErrInvalidPhone
-	}
-
+func (s *AuthService) issueOTP(ctx context.Context, phone string) (*models.RequestCodeResponse, error) {
 	code, err := generateOTP()
 	if err != nil {
 		return nil, err
@@ -193,12 +191,7 @@ func (s *AuthService) RequestCode(ctx context.Context, rawPhone string) (*models
 	return resp, nil
 }
 
-
-
-func (s *AuthService) VerifyCode(ctx context.Context, rawPhone, code string) (*models.AuthResponse, error) {
-	phone := s.normalizePhone(rawPhone)
-	code = strings.TrimSpace(code)
-
+func (s *AuthService) consumeOTP(ctx context.Context, phone, code string) error {
 	var codeHash string
 	var expiresAt time.Time
 	err := s.pool.QueryRow(ctx, `
@@ -210,21 +203,37 @@ func (s *AuthService) VerifyCode(ctx context.Context, rawPhone, code string) (*m
 		var exists bool
 		_ = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM otp_codes WHERE phone = $1);`, phone).Scan(&exists)
 		if exists {
-			return nil, ErrTooManyAttempts
+			return ErrTooManyAttempts
 		}
-		return nil, ErrInvalidCode
+		return ErrInvalidCode
 	}
 	if err != nil {
-		return nil, fmt.Errorf("ошибка проверки OTP: %w", err)
+		return fmt.Errorf("ошибка проверки OTP: %w", err)
 	}
 
 	if time.Now().After(expiresAt) {
-		return nil, ErrCodeExpired
+		return ErrCodeExpired
 	}
 	if !hmac.Equal([]byte(s.hashOTP(phone, code)), []byte(codeHash)) {
-		return nil, ErrInvalidCode
+		return ErrInvalidCode
 	}
 	_, _ = s.pool.Exec(ctx, `DELETE FROM otp_codes WHERE phone = $1;`, phone)
+	return nil
+}
+
+func (s *AuthService) RequestCode(ctx context.Context, rawPhone string) (*models.RequestCodeResponse, error) {
+	phone := s.normalizePhone(rawPhone)
+	if !validPhone(phone) {
+		return nil, ErrInvalidPhone
+	}
+	return s.issueOTP(ctx, phone)
+}
+
+func (s *AuthService) VerifyCode(ctx context.Context, rawPhone, code string) (*models.AuthResponse, error) {
+	phone := s.normalizePhone(rawPhone)
+	if err := s.consumeOTP(ctx, phone, strings.TrimSpace(code)); err != nil {
+		return nil, err
+	}
 
 	userID, isNewUser, err := s.findOrCreateUser(ctx, phone)
 	if err != nil {
@@ -501,6 +510,73 @@ func (s *AuthService) SyncStats(ctx context.Context, userID string, unlockedAchi
 	return s.GetProfile(ctx, userID)
 }
 
+func (s *AuthService) validateNewPhone(ctx context.Context, userID, rawPhone string) (string, error) {
+	phone := s.normalizePhone(rawPhone)
+	if !validPhone(phone) {
+		return "", ErrInvalidPhone
+	}
+
+	user, err := s.getUser(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if user.Phone == phone {
+		return "", ErrSamePhone
+	}
+
+	var taken bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE phone = $1 AND id <> $2);`, phone, userID).Scan(&taken); err != nil {
+		return "", fmt.Errorf("ошибка проверки номера телефона: %w", err)
+	}
+	if taken {
+		return "", ErrPhoneTaken
+	}
+	return phone, nil
+}
+
+func (s *AuthService) RequestPhoneChangeCode(ctx context.Context, userID, rawPhone string) (*models.RequestCodeResponse, error) {
+	phone, err := s.validateNewPhone(ctx, userID, rawPhone)
+	if err != nil {
+		return nil, err
+	}
+	return s.issueOTP(ctx, phone)
+}
+
+func (s *AuthService) ChangePhone(ctx context.Context, userID, rawPhone, code string) (*models.ChangePhoneResponse, error) {
+	phone, err := s.validateNewPhone(ctx, userID, rawPhone)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.consumeOTP(ctx, phone, strings.TrimSpace(code)); err != nil {
+		return nil, err
+	}
+
+	tag, err := s.pool.Exec(ctx, `UPDATE users SET phone = $1 WHERE id = $2;`, phone, userID)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return nil, ErrPhoneTaken
+		}
+		return nil, fmt.Errorf("ошибка обновления номера телефона: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrUserNotFound
+	}
+
+	accessToken, err := s.generateAccessToken(userID, phone)
+	if err != nil {
+		return nil, err
+	}
+	user, err := s.GetProfile(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return &models.ChangePhoneResponse{
+		AccessToken: accessToken,
+		User:        *user,
+	}, nil
+}
+
 func (s *AuthService) DeleteAccount(ctx context.Context, userID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -512,8 +588,17 @@ func (s *AuthService) DeleteAccount(ctx context.Context, userID string) error {
 		return fmt.Errorf("ошибка анонимизации телеметрии: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1;`, userID); err != nil {
+	var phone string
+	err = tx.QueryRow(ctx, `DELETE FROM users WHERE id = $1 RETURNING phone;`, userID).Scan(&phone)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrUserNotFound
+	}
+	if err != nil {
 		return fmt.Errorf("ошибка удаления пользователя: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM otp_codes WHERE phone = $1;`, phone); err != nil {
+		return fmt.Errorf("ошибка удаления OTP-кодов: %w", err)
 	}
 
 	return tx.Commit(ctx)

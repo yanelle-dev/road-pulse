@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
-import 'package:latlong2/latlong.dart' hide Path;
+import 'package:yandex_maps_mapkit_lite/mapkit.dart' as ymk;
+import 'package:yandex_maps_mapkit_lite/yandex_map.dart';
+
 import 'address_service.dart';
 import 'api_service.dart';
 import 'app_theme.dart';
 import 'calculations.dart';
+import 'widgets/map_icons.dart';
 
 class PotholeDetailsScreen extends StatefulWidget {
   final Map<String, dynamic>? defect;
@@ -18,6 +20,8 @@ class PotholeDetailsScreen extends StatefulWidget {
 class _PotholeDetailsScreenState extends State<PotholeDetailsScreen> {
   String? _resolvedAddress;
   late Future<List<DefectComment>> _commentsFuture;
+  ymk.MapWindow? _miniMapWindow;
+  bool? _appliedNightMode;
 
   int get _clusterId => ((widget.defect?['cluster_id'] ?? widget.defect?['id'] ?? 0) as num).toInt();
   double? get _lat => (widget.defect?['lat'] ?? widget.defect?['latitude'] as num?)?.toDouble();
@@ -242,7 +246,7 @@ class _PotholeDetailsScreenState extends State<PotholeDetailsScreen> {
                   const SizedBox(height: 10),
                   _buildConfirmationCard(colors, _isConfirmed, _uniqueUsers, _totalHits),
                   const SizedBox(height: 10),
-                  _buildMiniMap(colors, isDark, LatLng(lat, lon), levelColor),
+                  _buildMiniMap(colors, isDark, ymk.Point(latitude: lat, longitude: lon), levelColor),
                   const SizedBox(height: 10),
                   _buildActionButtons(context, colors),
                   const SizedBox(height: 10),
@@ -485,7 +489,13 @@ class _PotholeDetailsScreenState extends State<PotholeDetailsScreen> {
     );
   }
 
-  Widget _buildMiniMap(PolotnoColors colors, bool isDark, LatLng point, Color levelColor) {
+  Widget _buildMiniMap(PolotnoColors colors, bool isDark, ymk.Point point, Color levelColor) {
+    final map = _miniMapWindow?.map;
+    if (map != null && map.isValid() && _appliedNightMode != isDark) {
+      map.nightModeEnabled = isDark;
+      _appliedNightMode = isDark;
+    }
+
     return Container(
       height: 160,
       clipBehavior: Clip.antiAlias,
@@ -494,38 +504,32 @@ class _PotholeDetailsScreenState extends State<PotholeDetailsScreen> {
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: colors.edge2),
       ),
-      child: FlutterMap(
-        options: MapOptions(
-          initialCenter: point,
-          initialZoom: 15.5,
-          interactionOptions: const InteractionOptions(flags: InteractiveFlag.none),
-        ),
-        children: [
-          TileLayer(
-            urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-            userAgentPackageName: 'com.roadpulse.app',
-            tileBuilder: isDark ? darkModeTileBuilder : null,
-          ),
-          CircleLayer(
-            circles: [
-              CircleMarker(
-                point: point,
-                color: levelColor.withValues(alpha: 0.25),
-                useRadiusInMeter: true,
-                radius: 35,
-              ),
-              CircleMarker(
-                point: point,
-                color: levelColor,
-                borderColor: colors.asphalt,
-                borderStrokeWidth: 3,
-                useRadiusInMeter: true,
-                radius: 12,
-              ),
-            ],
-          ),
-        ],
-      ),
+      child: isMapkitReady
+          ? YandexMap(
+              onMapCreated: (mapWindow) {
+                _miniMapWindow = mapWindow;
+                final m = mapWindow.map;
+                m.scrollGesturesEnabled = false;
+                m.zoomGesturesEnabled = false;
+                m.rotateGesturesEnabled = false;
+                m.tiltGesturesEnabled = false;
+                m.nightModeEnabled = isDark;
+                _appliedNightMode = isDark;
+                m.move(ymk.CameraPosition(point, zoom: 15.5, azimuth: 0, tilt: 0));
+
+                final objs = m.mapObjects;
+                objs.clear();
+                final outer = objs.addCircle(ymk.Circle(point, radius: 35));
+                outer.fillColor = levelColor.withValues(alpha: 0.25);
+                outer.strokeWidth = 0;
+
+                final inner = objs.addCircle(ymk.Circle(point, radius: 12));
+                inner.fillColor = levelColor;
+                inner.strokeColor = colors.asphalt;
+                inner.strokeWidth = 3;
+              },
+            )
+          : buildMapkitPlaceholder(colors),
     );
   }
 

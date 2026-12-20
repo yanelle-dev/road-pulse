@@ -320,9 +320,7 @@ class _ListScreenState extends State<ListScreen> {
           onTap: () {
             Navigator.push(
               context,
-              MaterialPageRoute(
-                builder: (_) => PotholeDetailsScreen(defect: defect),
-              ),
+              polotnoRoute(PotholeDetailsScreen(defect: defect)),
             );
           },
           child: Padding(

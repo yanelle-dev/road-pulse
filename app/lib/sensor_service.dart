@@ -11,10 +11,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'achievement_service.dart';
 import 'api_service.dart';
+import 'calculations.dart';
 import 'constants.dart';
 import 'detection.dart';
 import 'fresh_prefs.dart';
 import 'gps.dart';
+import 'recording_settings.dart';
 
 @pragma('vm:entry-point')
 void startCallback() {
@@ -108,6 +110,7 @@ class SensorTaskHandler extends TaskHandler {
 
   Position? _lastDistancePosition;
   double _pendingDistanceMeters = 0.0;
+  double _minDefectSpeedKmh = kMinDefectSpeedKmh;
   double _tripDistanceMeters = 0.0;
   DateTime _lastDistanceSync = DateTime.now();
   DateTime _syncBackoffUntil = DateTime.fromMillisecondsSinceEpoch(0);
@@ -137,6 +140,9 @@ class SensorTaskHandler extends TaskHandler {
 
     final prefs = await freshPrefs();
     _pendingDistanceMeters = prefs.getDouble(kKeyPendingDistanceMeters) ?? 0.0;
+    _minDefectSpeedKmh = RecordingSettings.clampSpeed(
+      prefs.getDouble(kKeyMinRecordSpeedKmh) ?? kMinDefectSpeedKmh,
+    );
     _loadQueue(prefs);
     _tripDistanceMeters = 0.0;
     await prefs.setDouble(kKeyTripMeters, 0.0);
@@ -269,7 +275,7 @@ class SensorTaskHandler extends TaskHandler {
   }
 
   void _updateDistance(Position p) {
-    if (p.accuracy > kOdometerMaxAccuracyM) return;
+    if (p.accuracy <= 0 || p.accuracy > kOdometerDriftAccuracyM) return;
     final last = _lastDistancePosition;
     if (last == null) {
       _lastDistancePosition = p;
@@ -281,12 +287,30 @@ class SensorTaskHandler extends TaskHandler {
       p.latitude,
       p.longitude,
     );
+    final dtSec = max(
+      0.0,
+      p.timestamp.difference(last.timestamp).inMilliseconds / 1000.0,
+    );
 
-    if (d < kOdometerMinStepM) return;
+    if (d >= kOdometerMaxStepM && dtSec > 10.0) {
+      _lastDistancePosition = p;
+      return;
+    }
+
+    if (!shouldCountOdometerStep(
+      distanceM: d,
+      accuracyM: p.accuracy,
+      lastAccuracyM: last.accuracy,
+      speedMs: p.speed,
+      dtSec: dtSec,
+    )) {
+      if (p.accuracy + 5.0 < last.accuracy) {
+        _lastDistancePosition = p;
+      }
+      return;
+    }
+
     _lastDistancePosition = p;
-
-    if (d >= kOdometerMaxStepM) return;
-
     _tripDistanceMeters += d;
     _pendingDistanceMeters += d;
     _pendingDirty = true;
@@ -369,7 +393,7 @@ class SensorTaskHandler extends TaskHandler {
       if (t < _blockedUntil) return;
       final fix = _freshFix(t, 3000);
       if (fix == null ||
-          fix.speedKmh < kMinDefectSpeedKmh ||
+          fix.speedKmh < _minDefectSpeedKmh ||
           fix.pos.accuracy > 40) {
         return;
       }
@@ -499,7 +523,7 @@ class SensorTaskHandler extends TaskHandler {
     final fix = _freshFix(t, 3000);
     if (fix == null ||
         fix.pos.accuracy > 40 ||
-        fix.speedKmh < kMinDefectSpeedKmh ||
+        fix.speedKmh < _minDefectSpeedKmh ||
         fix.speedKmh > _roughMaxSpeedKmh) {
       return;
     }
@@ -677,6 +701,17 @@ class SensorTaskHandler extends TaskHandler {
   void _log(String msg) => FlutterForegroundTask.sendDataToMain(msg);
 
 
+
+  @override
+  void onReceiveData(Object data) {
+    if (data is String && data.startsWith('MIN_SPEED:')) {
+      final parsed = double.tryParse(data.substring('MIN_SPEED:'.length));
+      if (parsed != null && !parsed.isNaN) {
+        _minDefectSpeedKmh = RecordingSettings.clampSpeed(parsed);
+        _log('Порог записи: ${_minDefectSpeedKmh.round()} км/ч');
+      }
+    }
+  }
 
   @override
   void onRepeatEvent(DateTime timestamp) {

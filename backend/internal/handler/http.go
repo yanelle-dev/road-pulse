@@ -29,8 +29,11 @@ func respondError(w http.ResponseWriter, err error) {
 		errors.Is(err, service.ErrInvalidComment),
 		errors.Is(err, service.ErrInvalidProfile),
 		errors.Is(err, service.ErrInvalidPhone),
+		errors.Is(err, service.ErrSamePhone),
 		errors.Is(err, service.ErrInvalidTrip):
 		respondDetail(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, service.ErrPhoneTaken):
+		respondDetail(w, http.StatusConflict, err.Error())
 	case errors.Is(err, service.ErrInvalidCode),
 		errors.Is(err, service.ErrCodeExpired),
 		errors.Is(err, service.ErrInvalidToken):

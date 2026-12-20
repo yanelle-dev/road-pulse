@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -7,6 +9,7 @@ import 'package:road_pulse/api_service.dart';
 import 'package:road_pulse/calculations.dart';
 import 'package:road_pulse/constants.dart';
 import 'package:road_pulse/fresh_prefs.dart';
+import 'package:road_pulse/notification_service.dart';
 
 void main() {
   group('communityBadgeText — процентили и ранги сообщества (№4, №12)', () {
@@ -135,9 +138,38 @@ void main() {
 
   group('ApiService — конфигурация URL адресов через окружение (№6)', () {
     test('дефолтный baseUrl и apiUrl соответствуют спецификации', () {
-      expect(ApiService.baseUrl, 'http://64.188.74.105:8001/api/v1');
-      expect(ApiService.apiUrl, 'http://64.188.74.105:8001/api/v1/telemetry');
+      expect(ApiService.baseUrl, 'http://185.37.228.135:8001/api/v1');
+      expect(ApiService.apiUrl, 'http://185.37.228.135:8001/api/v1/telemetry');
       expect(ApiService.baseUrl.endsWith('/'), isFalse);
+    });
+  });
+
+  group('NotificationService — локальное уведомление с OTP-кодом', () {
+    test('отправляет title, body и code в нативный канал на Android', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final calls = <MethodCall>[];
+      const channel = MethodChannel('com.roadpulse.app/notifications');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return null;
+      });
+
+      try {
+        await NotificationService.showOtpCode('4821');
+        expect(calls, hasLength(1));
+        expect(calls.single.method, 'showOtp');
+        expect(calls.single.arguments, {
+          'title': 'Дорожный пульс',
+          'body': 'Код подтверждения: 4821',
+          'code': '4821',
+        });
+      } finally {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+        debugDefaultTargetPlatformOverride = null;
+      }
     });
   });
 

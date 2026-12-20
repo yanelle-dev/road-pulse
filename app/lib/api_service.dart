@@ -197,7 +197,7 @@ class DefectSendResult {
 class ApiService {
   static const String baseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'http://194.76.172.75:8001/api/v1',
+    defaultValue: 'http://185.37.228.135:8001/api/v1',
   );
   static const String apiUrl = '$baseUrl/telemetry';
 
@@ -741,8 +741,103 @@ class ApiService {
     };
   }
 
+  static String _parseErrorDetail(String body, String fallback) {
+    try {
+      final data = jsonDecode(body);
+      if (data is Map && data['detail'] is String) {
+        final detail = (data['detail'] as String).trim();
+        if (detail.isNotEmpty) return detail;
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
+  static Future<({bool success, String? code, String? errorMessage})>
+      requestPhoneChangeCode(String phone) async {
+    try {
+      final token = await getAccessToken();
+      if (token == null || token.isEmpty) {
+        return (success: false, code: null, errorMessage: 'Требуется повторный вход');
+      }
+      final response = await _client.post(
+        Uri.parse('$baseUrl/auth/change-phone/request-code'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: jsonEncode({'phone': phone}),
+      ).timeout(_httpTimeout);
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final rawCode = data['code']?.toString();
+        return (
+          success: true,
+          code: (rawCode != null && rawCode.isNotEmpty) ? rawCode : null,
+          errorMessage: null,
+        );
+      }
+      return (
+        success: false,
+        code: null,
+        errorMessage: _parseErrorDetail(response.body, 'Не удалось отправить код'),
+      );
+    } catch (e) {
+      debugPrint('Ошибка запроса смены номера: $e');
+      return (success: false, code: null, errorMessage: 'Ошибка сети');
+    }
+  }
+
+  static Future<({bool success, String? phone, String? errorMessage})>
+      confirmPhoneChange(String phone, String code) async {
+    try {
+      final token = await getAccessToken();
+      if (token == null || token.isEmpty) {
+        return (success: false, phone: null, errorMessage: 'Требуется повторный вход');
+      }
+      final response = await _client.post(
+        Uri.parse('$baseUrl/auth/change-phone/verify'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        body: jsonEncode({'phone': phone, 'code': code}),
+      ).timeout(_httpTimeout);
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final access = data['access_token']?.toString() ?? '';
+        final user = data['user'] as Map<String, dynamic>?;
+        final updatedPhone = user?['phone']?.toString() ?? phone;
+        final prefs = await freshPrefs();
+        if (access.isNotEmpty) {
+          await prefs.setString(_keyAccessToken, access);
+        }
+        await prefs.setString(_keyUserPhone, updatedPhone);
+        return (success: true, phone: updatedPhone, errorMessage: null);
+      }
+      return (
+        success: false,
+        phone: null,
+        errorMessage: _parseErrorDetail(response.body, 'Неверный код подтверждения'),
+      );
+    } catch (e) {
+      debugPrint('Ошибка подтверждения смены номера: $e');
+      return (success: false, phone: null, errorMessage: 'Ошибка сети');
+    }
+  }
+
+  static Future<void> _stopForegroundService() async {
+    try {
+      if (await FlutterForegroundTask.isRunningService) {
+        await FlutterForegroundTask.stopService();
+      }
+    } catch (_) {}
+  }
+
   static Future<void> logout() async {
-    final prefs = await SharedPreferences.getInstance();
+    await _stopForegroundService();
+    final prefs = await freshPrefs();
     final refreshToken = prefs.getString(_keyRefreshToken);
     if (refreshToken != null && refreshToken.isNotEmpty) {
       try {
@@ -757,7 +852,7 @@ class ApiService {
   }
 
   static Future<void> _clearSession() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await freshPrefs();
     for (final key in [
       _keyAccessToken,
       _keyRefreshToken,
@@ -765,11 +860,22 @@ class ApiService {
       _keyUserName,
       _keyUserCity,
       _keyUserClearance,
+      'auth_car_model',
+      'auth_car_tires',
+      kKeyActivityCache,
+      'achievements_progress_v1',
+      'achievements_total_distance_m',
+      _keyDefectsCount,
+      'pending_defects_v1',
+      kKeyPendingDistanceMeters,
+      kKeyTripMeters,
+      kKeyDistanceBatchId,
+      kKeyDistanceBatchMeters,
     ]) {
       await prefs.remove(key);
     }
+    logs.value = const [];
   }
-
 
   static Future<bool> deleteAccount() async {
     try {
@@ -784,11 +890,15 @@ class ApiService {
         },
       ).timeout(_httpTimeout);
       if (res.statusCode == 200) {
-        await logout();
+        final prefs = await freshPrefs();
+        await prefs.remove(_keyAccessToken);
+        await prefs.remove(_keyRefreshToken);
+        await _stopForegroundService();
+        await _clearSession();
         return true;
       }
     } catch (e) {
-      debugPrint("Ошибка удаления аккаунта: $e");
+      debugPrint('Ошибка удаления аккаунта: $e');
     }
     return false;
   }

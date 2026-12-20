@@ -156,7 +156,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 onPressed: () async {
                   await Navigator.push(
                     context,
-                    MaterialPageRoute(builder: (_) => const AccountScreen()),
+                    polotnoRoute(const AccountScreen()),
                   );
                   if (mounted) {
                     setState(() {

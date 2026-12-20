@@ -42,6 +42,37 @@ bool isCountableStep(double distanceM, double accuracyM) {
   return distanceM >= kOdometerMinStepM && distanceM < kOdometerMaxStepM;
 }
 
+bool shouldCountOdometerStep({
+  required double distanceM,
+  required double accuracyM,
+  required double lastAccuracyM,
+  required double speedMs,
+  required double dtSec,
+}) {
+  if (accuracyM <= 0 || accuracyM > kOdometerDriftAccuracyM) {
+    return false;
+  }
+  if (lastAccuracyM <= 0 || lastAccuracyM > kOdometerDriftAccuracyM) {
+    return false;
+  }
+  if (distanceM >= kOdometerMaxStepM) {
+    return false;
+  }
+  if (dtSec > 0 && distanceM / dtSec > kOdometerMaxSpeedMs) {
+    return false;
+  }
+
+  final maxAcc = math.max(accuracyM, lastAccuracyM);
+  final stationary = speedMs >= 0 && speedMs < kOdometerMinSpeedMs;
+  if (stationary) {
+    return distanceM >= math.max(kOdometerMinDisplacementM, maxAcc * 1.2);
+  }
+  if (speedMs < 0 || speedMs < 2.5) {
+    return distanceM >= math.max(kOdometerMinDisplacementM, maxAcc * 0.4);
+  }
+  return distanceM >= 2.0;
+}
+
 
 
 int defectSeverity(Map<String, dynamic> defect) {

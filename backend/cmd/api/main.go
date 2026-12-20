@@ -107,6 +107,8 @@ func main() {
 				r.Patch("/me", authHandler.UpdateMe)
 				r.Delete("/me", authHandler.DeleteMe)
 				r.Post("/sync-stats", authHandler.SyncStats)
+				r.With(codeLimit).Post("/change-phone/request-code", authHandler.RequestPhoneChangeCode)
+				r.With(verifyLimit).Post("/change-phone/verify", authHandler.ConfirmPhoneChange)
 			})
 		})
 
